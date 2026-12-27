@@ -1,6 +1,7 @@
 package de.undercouch.gradle.tasks.download;
 
 import de.undercouch.gradle.tasks.download.internal.CachingHttpClientFactory;
+import de.undercouch.gradle.tasks.download.internal.CustomHttpRequestRetryStrategy;
 import de.undercouch.gradle.tasks.download.internal.DefaultDownloadDetails;
 import de.undercouch.gradle.tasks.download.internal.HttpClientFactory;
 import de.undercouch.gradle.tasks.download.internal.ProgressLoggerWrapper;
@@ -32,6 +33,7 @@ import org.apache.hc.core5.http.HttpHeaders;
 import org.apache.hc.core5.http.HttpHost;
 import org.apache.hc.core5.http.HttpResponse;
 import org.apache.hc.core5.http.HttpStatus;
+import org.apache.hc.core5.http.Method;
 import org.apache.hc.core5.http.io.HttpClientResponseHandler;
 import org.apache.hc.core5.http.io.entity.StringEntity;
 import org.apache.hc.core5.util.Timeout;
@@ -63,6 +65,7 @@ import java.lang.reflect.Array;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.UnknownHostException;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.channels.AsynchronousFileChannel;
@@ -449,7 +452,11 @@ public class DownloadAction implements DownloadSpec, Serializable {
             }
 
             // perform the download
-            performDownload(response, destFile, progressLogger);
+            try {
+                performDownload(response, destFile, progressLogger);
+            } catch (IOException e) {
+                throw new BodyDownloadException(e);
+            }
 
             // set last-modified time of destination file
             long newTimestamp = parseLastModified(response);
@@ -826,9 +833,8 @@ public class DownloadAction implements DownloadSpec, Serializable {
             long timestamp, String etag, CloseableHttpClient client,
             HttpClientResponseHandler<T> responseHandler) throws IOException {
         // configure authentication
-        HttpClientContext context = null;
+        HttpClientContext context = HttpClientContext.create();
         if (username.isPresent() && password.isPresent()) {
-            context = HttpClientContext.create();
             Credentials c = new UsernamePasswordCredentials(username.get(),
                     password.get().toCharArray());
             addAuthentication(httpHost, c, context, preemptiveAuth.get());
@@ -860,9 +866,6 @@ public class DownloadAction implements DownloadSpec, Serializable {
         String proxyPassword = System.getProperty(scheme + ".proxyPassword");
         if (proxyHost != null && proxyPort != null &&
                 proxyUser != null && proxyPassword != null) {
-            if (context == null) {
-                context = HttpClientContext.create();
-            }
             int nProxyPort = Integer.parseInt(proxyPort);
             HttpHost proxy = new HttpHost(scheme, proxyHost, nProxyPort);
             Credentials credentials = new UsernamePasswordCredentials(
@@ -888,38 +891,61 @@ public class DownloadAction implements DownloadSpec, Serializable {
             }
         }
         
-        // execute request
-        client.execute(httpHost, req, context, response -> {
-            // handle response
-            int code = response.getCode();
+        // execute request and retry it if reading the response body fails
+        // (e.g. because the connection timed out while the body was streaming)
+        int maxRetries = retries.get();
+        if (maxRetries < 0) {
+            maxRetries = Integer.MAX_VALUE;
+        }
 
-            boolean valid;
-            if (statusValidator != null) {
-                valid = Boolean.TRUE.equals(statusValidator.transform(code));
-            } else {
-                valid = (code >= 200 && code <= 299) || code == HttpStatus.SC_NOT_MODIFIED;
-            }
+        while (true) {
+            try {
+                client.execute(httpHost, req, context, response -> {
+                    // handle response
+                    int code = response.getCode();
 
-            if (!valid) {
-                String url = httpHost + file;
-                String message = "HTTP status code: " + code + ", URL: " + url;
-                if (code == HttpStatus.SC_UNAUTHORIZED &&
-                        !response.containsHeader(HttpHeaders.WWW_AUTHENTICATE)) {
-                    message += ". Missing " + HttpHeaders.WWW_AUTHENTICATE +
-                            " header in response; use the preemptiveAuth flag" +
-                            " to send credentials in the first request.";
+                    boolean valid;
+                    if (statusValidator != null) {
+                        valid = Boolean.TRUE.equals(statusValidator.transform(code));
+                    } else {
+                        valid = (code >= 200 && code <= 299) || code == HttpStatus.SC_NOT_MODIFIED;
+                    }
+
+                    if (!valid) {
+                        String url = httpHost + file;
+                        String message = "HTTP status code: " + code + ", URL: " + url;
+                        if (code == HttpStatus.SC_UNAUTHORIZED &&
+                                !response.containsHeader(HttpHeaders.WWW_AUTHENTICATE)) {
+                            message += ". Missing " + HttpHeaders.WWW_AUTHENTICATE +
+                                    " header in response; use the preemptiveAuth flag" +
+                                    " to send credentials in the first request.";
+                        }
+                        String phrase = response.getReasonPhrase();
+                        if (phrase == null || phrase.isEmpty()) {
+                            phrase = message;
+                        } else {
+                            phrase += " (" + message + ")";
+                        }
+                        throw new ClientProtocolException(phrase);
+                    }
+
+                    return responseHandler.handleResponse(response);
+                });
+                return;
+            } catch (BodyDownloadException e) {
+                IOException cause = (IOException)e.getCause();
+                int attempt = CustomHttpRequestRetryStrategy.getAttempts(context) + 1;
+                if (attempt > maxRetries ||
+                        cause instanceof UnknownHostException ||
+                        !Method.isIdempotent(req.getMethod())) {
+                    throw cause;
                 }
-                String phrase = response.getReasonPhrase();
-                if (phrase == null || phrase.isEmpty()) {
-                    phrase = message;
-                } else {
-                    phrase += " (" + message + ")";
-                }
-                throw new ClientProtocolException(phrase);
+                CustomHttpRequestRetryStrategy.setAttempts(context, attempt);
+                CustomHttpRequestRetryStrategy.logRetry(logger, quiet.get(),
+                        maxRetries, attempt);
+                logger.debug("Request attempt failed", cause);
             }
-
-            return responseHandler.handleResponse(response);
-        });
+        }
     }
 
     /**
@@ -1437,6 +1463,15 @@ public class DownloadAction implements DownloadSpec, Serializable {
                 }
             }
             throw new IllegalArgumentException("Illegal value for 'useETag' flag");
+        }
+    }
+
+    /**
+     * An exception thrown when reading the response body failed
+     */
+    private static final class BodyDownloadException extends IOException {
+        BodyDownloadException(IOException cause) {
+            super(cause);
         }
     }
 }
